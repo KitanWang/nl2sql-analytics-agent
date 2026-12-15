@@ -47,35 +47,37 @@ TABLE_FILE = {
 }
 
 
+def create_database(processed: Path, db_path: Path, *, verbose: bool = False) -> None:
+    """Materialize a standalone warehouse from the specified snapshot."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.unlink(missing_ok=True)
+    with duckdb.connect(str(db_path)) as con:
+        for table in TABLES:
+            path = processed / f"{TABLE_FILE[table.name]}.parquet"
+            con.execute(ddl(table))
+            cols = ", ".join(f'"{c.name}"' for c in table.columns)
+            con.execute(
+                f"INSERT INTO {table.name} ({cols}) SELECT {cols} FROM read_parquet(?)",
+                [str(path)],
+            )
+            if verbose:
+                n = con.execute(f"SELECT COUNT(*) FROM {table.name}").fetchone()[0]
+                print(f"      {table.name:<15} {n:>7,} rows")
+        for sql in VIEWS_SQL:
+            con.execute(sql)
+
+
 def build() -> dict:
     print("[1/4] 合成原始数据 …")
     raw = inject_dirty(generate(SynthConfig()))
 
     print("[2/4] pandas 清洗 …")
     result = clean(raw)
-    paths = write_parquet(result.data, PROCESSED)
+    write_parquet(result.data, PROCESSED)
     print(f"      parquet → {PROCESSED}")
 
     print("[3/4] 建 DuckDB …")
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if DB_PATH.exists():
-        DB_PATH.unlink()
-    con = duckdb.connect(str(DB_PATH))
-    for table in TABLES:
-        fname = TABLE_FILE[table.name]
-        con.execute(ddl(table))
-        # 显式列出数仓字段：Parquet 里还带着审计列（金额校验的中间结果），不应入库
-        cols = ", ".join(f'"{c.name}"' for c in table.columns)
-        con.execute(
-            f"INSERT INTO {table.name} ({cols}) "
-            f"SELECT {cols} FROM read_parquet('{paths[fname]}')"
-        )
-        n = con.execute(f"SELECT COUNT(*) FROM {table.name}").fetchone()[0]
-        print(f"      {table.name:<15} {n:>7,} 行")
-    for sql in VIEWS_SQL:
-        con.execute(sql)
-    print("      视图 v_order_fact 已创建")
-    con.close()
+    create_database(PROCESSED, DB_PATH, verbose=True)
 
     print("[4/4] 写数据质量报告 …")
     report = render_quality_report(result)
@@ -83,8 +85,8 @@ def build() -> dict:
     REPORT.write_text(report, encoding="utf-8")
     stats = {
         "cleaning": result.stats,
-        "report": str(REPORT.relative_to(ROOT)),
-        "db": str(DB_PATH.relative_to(ROOT)),
+        "report": REPORT.relative_to(ROOT).as_posix(),
+        "db": DB_PATH.relative_to(ROOT).as_posix(),
     }
     STATS.write_text(json.dumps(stats, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     print(f"完成。内容指纹 {result.stats['content_hash']}")

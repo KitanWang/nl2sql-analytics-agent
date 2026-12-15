@@ -110,7 +110,8 @@ class _FakeAgent:
         self.result = result
         self.cfg = type("C", (), {"answer_question": True})()
 
-    def run(self, question: str) -> AgentResult:
+    def run(self, question: str, *, with_answer: bool) -> AgentResult:
+        self.with_answer = with_answer
         return self.result
 
 
@@ -146,3 +147,13 @@ def test_ask_without_llm_returns_503(client, monkeypatch) -> None:
     monkeypatch.setattr(server, "get_agent", boom)
     r = client.post("/ask", json={"question": "销售额"})
     assert r.status_code == 503
+
+
+def test_answer_option_is_request_local(client, monkeypatch):
+    agent = _FakeAgent(AgentResult(question="q"))
+    monkeypatch.setattr(server, "get_agent", lambda: agent)
+    for enabled in (False, True):
+        response = client.post("/ask", json={"question": "sales", "with_answer": enabled})
+        assert response.status_code == 200
+        assert agent.with_answer is enabled
+        assert agent.cfg.answer_question is True

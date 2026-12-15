@@ -227,7 +227,8 @@ class TestTokenizer:
 
 class TestRetriever:
     @pytest.fixture(scope="class")
-    def retriever(self):
+    @classmethod
+    def retriever(cls):
         return BM25Retriever().fit(list(EXAMPLES))
 
     def test_retrieves_channel_question(self, retriever) -> None:
@@ -264,3 +265,18 @@ class TestRetriever:
         bottom = hits[-1][1]
         assert top > bottom
         assert "毛利率" in hits[0][0].question
+
+
+def test_scalar_rejects_extra_rows():
+    assert not judge(case(), result([(100,), (999,)])).correct
+
+
+def test_cannot_switch_columns_between_groups():
+    c = case("series", [["a", 10], ["b", 20]])
+    assert not judge(c, result([("a", 0, 10, 10), ("b", 0, 20 + 1, 0, 20)])).correct
+    assert not judge(c, result([("a", 0, 10, 0, 0), ("b", 0, 5, 20, 0)])).correct
+
+
+def test_month_comparison_preserves_year():
+    c = case("series", [["2025-01", 10]])
+    assert not judge(c, result([("2024-01", 10)])).correct

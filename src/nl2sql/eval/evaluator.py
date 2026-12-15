@@ -122,6 +122,8 @@ def _keys_equal(a: Any, b: Any) -> bool:
     ka, kb = _key(a), _key(b)
     if ka == kb:
         return True
+    if re.match(r"^\d{4}-", ka) and re.match(r"^\d{4}-", kb):
+        return False
 
     def as_quarter(x: Any) -> str | None:
         """把「季度序号」或「季初日期」都归成 Q1..Q4。"""
@@ -212,6 +214,8 @@ def judge(case: EvalCase, res: AgentResult) -> JudgeResult:
 
     # 2) 标量题
     if case.kind == "scalar":
+        if len(rows) != 1 or not rows[0]:
+            return JudgeResult(False, "行数不符", f"标量应返回一行，实际 {len(rows)} 行")
         first = rows[0][0] if rows[0] else None
         if isinstance(exp, (int, float)):
             if values_equal(first, exp, case.tolerance):
@@ -237,7 +241,7 @@ def judge(case: EvalCase, res: AgentResult) -> JudgeResult:
     def align(cands_per_row: list[list[list[Any]]]) -> tuple[bool, str]:
         # 先试顺序敏感/顺序无关两种比较，任一成功即可
         for scheme in range(max(len(c) for c in cands_per_row)):
-            pick = [c[min(scheme, len(c) - 1)] for c in cands_per_row]
+            pick = [c[scheme] for c in cands_per_row]
             if case.order_sensitive:
                 bad = next((i for i, (g, e) in enumerate(zip(pick, exp_rows))
                             if not _row_equal(g, e, case.tolerance)), None)
@@ -256,12 +260,14 @@ def judge(case: EvalCase, res: AgentResult) -> JudgeResult:
                     return True, ""
         return False, ""
 
+    if len({len(r) for r in rows}) != 1:
+        return JudgeResult(False, "行数不符", "结果列数不一致")
     cands = [_crop_candidates(r, n_exp_cols) for r in rows]
     ok, _ = align(cands)
     if ok:
         return JudgeResult(True)
 
-    # 失败时给出最有信息量的说明
+    # Report the first mismatch for ordered comparisons.
     got = [_crop_candidates(r, n_exp_cols)[0] for r in rows]
     if case.order_sensitive:
         for i, (g, e) in enumerate(zip(got, exp_rows)):
@@ -270,7 +276,7 @@ def judge(case: EvalCase, res: AgentResult) -> JudgeResult:
                     False, "数值误差" if _keys_match(g, e, case.tolerance) else "排序不符",
                     f"第 {i + 1} 行：得到 {g}，期望 {e}"
                 )
-    return JudgeResult(False, "数值误差", f"得到 {got[0]}，期望 {exp_rows[0]}")
+    return JudgeResult(False, "数值误差", "分组或指标不一致，未找到适用于全部行的列组合")
 
 
 def _normalize_expected(exp: Any) -> list[list[Any]]:
@@ -311,14 +317,9 @@ def _crop_candidates(row: tuple, expected_ncols: int) -> list[list[Any]]:
         for i in range(1, len(r)):
             cands.append([r[0], r[i]])
 
-    # 去重但保持顺序
-    out, seen = [], set()
-    for c in cands:
-        k = tuple(str(x) for x in c)
-        if k not in seen:
-            seen.add(k)
-            out.append(c)
-    return out
+    # Keep positional duplicates: equal values in one row must not shift the
+    # selected column in other rows.
+    return cands
 
 
 def _normalize_got(row: tuple, expected_ncols: int) -> list[Any]:
@@ -402,6 +403,7 @@ class RunSummary:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     repairs: int = 0
+    precision_correct: int = 0
     records: list[dict] = field(default_factory=list)
 
     @property
@@ -418,6 +420,7 @@ class RunSummary:
             "n": self.n,
             "correct": self.correct,
             "accuracy": round(self.accuracy, 4),
+            "precision_correct": self.precision_correct,
             "avg_ms": round(self.avg_ms, 1),
             "total_ms": round(self.total_ms, 1),
             "prompt_tokens": self.prompt_tokens,
@@ -438,6 +441,8 @@ def run_profile(
     verbose: bool = True,
     stop_after: int | None = None,
 ) -> RunSummary:
+    from nl2sql.eval.precision import matches_precision
+
     s = RunSummary(profile=profile)
     t_start = time.perf_counter()
     for i, case in enumerate(cases, 1):
@@ -446,6 +451,8 @@ def run_profile(
         res = agent.run(case.question)
         base = judge(case, res)
         verdict = refine_error(case, res, base)
+        precision_match = matches_precision(case, res)
+        s.precision_correct += int(precision_match)
         s.n += 1
         s.total_ms += res.total_ms
         s.prompt_tokens += res.prompt_tokens
@@ -478,6 +485,8 @@ def run_profile(
             "error_stage": res.error_stage,
             "error": res.error,
             "verdict": verdict.to_dict(),
+            "precision_match": precision_match,
+            "grain_changes": [st.payload for st in res.steps if st.stage == "grain"],
             "guard_violations": res.guard_violations,
             "retrieved": res.retrieved,
             "grounding_ok": next(
@@ -517,16 +526,16 @@ def render_markdown(summaries: list[RunSummary]) -> str:
         "# 评测结果",
         "",
         "> 由 `scripts/run_eval.py` 自动生成；每行数字来自实际执行，"
-        "原始记录见 `reports/preds/records_*.jsonl`。",
+        "原始记录见 `outputs/live/preds/records_*.jsonl`。",
         "",
         "## 1. 总览",
         "",
-        "| 配置 | 准确率 | 正确/总数 | 平均耗时 | 自修复次数 | prompt tok | completion tok |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 配置 | 相对容差通过率 | 容差通过 | 按指标精度通过 | 平均耗时 | 自修复次数 | prompt tok | completion tok |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for s in summaries:
         lines.append(
-            f"| {s.profile} | **{s.accuracy:.1%}** | {s.correct}/{s.n} | "
+            f"| {s.profile} | **{s.accuracy:.1%}** | {s.correct}/{s.n} | {s.precision_correct}/{s.n} | "
             f"{s.avg_ms:.0f} ms | {s.repairs} | {s.prompt_tokens:,} | {s.completion_tokens:,} |"
         )
 

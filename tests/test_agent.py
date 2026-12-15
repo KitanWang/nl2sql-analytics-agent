@@ -261,3 +261,62 @@ def test_extract_json(raw: str, expected: dict) -> None:
 def test_extract_json_raises_on_garbage() -> None:
     with pytest.raises(ValueError):
         extract_json("完全没有 JSON")
+
+
+@pytest.mark.parametrize("text,value,ok", [
+    ("占比 23.53%", 0.2353, True),
+    ("占比 23.53％", 0.2153, False),
+    ("回款率 5%", 0.8, False),
+    ("支出 100 元", 1, False),
+    ("成交 3 单", 5, False),
+    ("合计 0 元", 250, False),
+    ("收入 2025 元", 2024, False),
+    ("2025 年收入 2024 元", 2024, True),
+])
+def test_grounding_units(text, value, ok):
+    assert check_grounding(text, [(value,)], ["metric"])[0] is ok
+
+
+def test_unsupported_answer_is_withheld(runner):
+    llm = FakeLLM([GOOD_SQL, "有效销售额为 123456 元"])
+    res = AnalyticsAgent(llm, runner).run("有效销售额是多少")
+    assert res.ok and res.rows
+    assert "123456" not in res.answer and "无法核实" in res.answer
+    assert any(s.stage == "grounding" and not s.ok for s in res.steps)
+
+
+def test_product_grain_end_to_end(runner):
+    import json
+    from nl2sql.eval.cases import load_cases
+    from nl2sql.eval.evaluator import judge
+
+    root = Path(__file__).resolve().parents[1]
+    cases = load_cases(root / "data/eval/cases.json")
+    case = next(c for c in cases if c.id == "E03")
+    path = root / "reports/preds/records_full.jsonl"
+    records = map(json.loads, path.read_text(encoding="utf-8").splitlines())
+    sql = next(r["sql"] for r in records if r["case_id"] == case.id)
+    for enabled in (False, True):
+        cfg = AgentConfig(answer_question=False, align_grain=enabled)
+        res = AnalyticsAgent(FakeLLM([sql]), runner, cfg).run(case.question)
+        assert res.ok and judge(case, res).correct == enabled
+        assert any(s.stage == "grain" for s in res.steps) == enabled
+        assert res.repairs == 0
+
+
+def test_eval_excludes_exact_example_and_preserves_custom_index(runner):
+    from nl2sql.semantics.retriever import Example
+
+    examples = (Example("商品销售额", GOOD_SQL), Example("商品销售额排名", GOOD_SQL))
+    cfg = AgentConfig(answer_question=False, exclude_exact_examples=True)
+    agent = AnalyticsAgent(FakeLLM([GOOD_SQL]), runner, cfg, examples=examples)
+    result = agent.run("商品销售额")
+    assert [r["question"] for r in result.retrieved] == ["商品销售额排名"]
+
+
+def test_answer_override_does_not_mutate_agent(runner):
+    llm = FakeLLM([GOOD_SQL, GOOD_SQL, "有效销售额约为 3.89 亿元。"])
+    agent = AnalyticsAgent(llm, runner)
+    assert not agent.run("sales", with_answer=False).answer
+    assert agent.run("sales").answer == "有效销售额约为 3.89 亿元。"
+    assert len(llm.calls) == 3

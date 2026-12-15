@@ -5,7 +5,7 @@
     uv run python scripts/run_eval.py --all                     # 全部配置（顺序跑）
     uv run python scripts/run_eval.py --all --limit 10          # 快速冒烟
 
-## 四个配置分别证明什么
+## 五个配置分别证明什么
 
 | profile | schema | 口径 | 少样本 | 自修复 | 用来回答 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 from pathlib import Path
@@ -37,7 +38,7 @@ from nl2sql.sqlsafe.executor import SQLRunner  # noqa: E402
 DB = ROOT / "data" / "warehouse.duckdb"
 PROCESSED = ROOT / "data" / "processed"
 CASES_JSON = ROOT / "data" / "eval" / "cases.json"
-REPORTS = ROOT / "reports"
+REPORTS = ROOT / "outputs" / "live"
 PREDS = REPORTS / "preds"
 
 PROFILES: dict[str, AgentConfig] = {
@@ -104,7 +105,8 @@ def main() -> int:
                 print(f"未知 profile：{name}", file=sys.stderr)
                 return 2
             print(f"\n=== {name} ===")
-            agent = AnalyticsAgent(llm, runner, PROFILES[name])
+            cfg = replace(PROFILES[name], exclude_exact_examples=True)
+            agent = AnalyticsAgent(llm, runner, cfg)
             summaries.append(run_profile(name, cases, agent, out_dir=PREDS))
     finally:
         runner.close()

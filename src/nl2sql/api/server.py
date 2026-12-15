@@ -185,12 +185,7 @@ def stats() -> dict[str, Any]:
 
 @app.post("/ask")
 def ask(req: AskRequest) -> dict[str, Any]:
-    agent = get_agent()
-    if not req.with_answer:
-        agent.cfg.answer_question = False
-    else:
-        agent.cfg.answer_question = True
-    result = agent.run(req.question.strip())
+    result = get_agent().run(req.question.strip(), with_answer=req.with_answer)
     payload = result.to_dict()
     payload["guard_rules"] = {
         "allowed_tables": sorted(ALLOWED_TABLES),

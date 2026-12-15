@@ -34,6 +34,7 @@ from nl2sql.prompts import (
     build_sql_prompt,
 )
 from nl2sql.semantics.examples import EXAMPLES
+from nl2sql.semantics.grain import align_sales_grain
 from nl2sql.semantics.retriever import BM25Retriever, Example
 from nl2sql.sqlsafe.executor import SQLRunner, cap_limit
 from nl2sql.sqlsafe.guard import GuardResult, guard
@@ -122,6 +123,8 @@ class AgentConfig:
     timeout_s: float = 8.0
     enforce_grounding: bool = True          # 解读结果里的数字必须出现在结果里
     temperature: float = 0.0
+    align_grain: bool = True
+    exclude_exact_examples: bool = False
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -144,9 +147,9 @@ def _normalize_number(text: str, suffix: str = "") -> tuple[float, float] | None
     """
     t = text.strip().replace(",", "")
     mult = 1.0
-    if suffix == "%":
-        return None
-    if suffix == "万":
+    if suffix in ("%", "％"):
+        mult = 0.01
+    elif suffix == "万":
         mult = 10_000.0
     elif suffix == "亿":
         mult = 100_000_000.0
@@ -156,7 +159,7 @@ def _normalize_number(text: str, suffix: str = "") -> tuple[float, float] | None
         return None
     # 显示精度：小数点后位数决定可容忍的误差
     decimals = len(t.split(".")[1]) if "." in t else 0
-    # 显示精度 × 单位换算：说「409.05 万」时真实值允许 ±5000 的误差
+    # 显示精度 × 单位换算：说「409.05 万」时真实值允许 ±50 的误差
     tol = 0.5 * (10 ** -decimals) * mult
     return val * mult, tol
 
@@ -171,7 +174,7 @@ def check_grounding(answer: str, rows: list[tuple], columns: list[str]) -> tuple
     这类错误比 SQL 写错更危险——SQL 错还能被评测集抓到，解读错**没人会去查**。
 
     做法：把答案里所有数字抠出来，与「结果集中所有数字」及「允许的派生值
-    （相邻列相除、求和）」比对。允许一定误差（四舍五入）。
+    （同列求和）」比对。允许一定误差（四舍五入）。
     """
     # DuckDB 的 SUM/AVG 返回 Decimal，COUNT 返回 int，都必须算数值
     def _num(v: Any) -> float | None:
@@ -189,13 +192,9 @@ def check_grounding(answer: str, rows: list[tuple], columns: list[str]) -> tuple
 
     # 结果集里的所有数值 + 常见派生值
     values: set[float] = set()
-    row_sums: list[float] = []
     for r in rows:
         nums = [n for n in (_num(v) for v in r) if n is not None]
         values.update(nums)
-        if nums:
-            row_sums.append(sum(nums))
-    values.update(row_sums)
     # 列求和（模型常会说「合计 xx」）
     ncols = max((len(r) for r in rows), default=0)
     for ci in range(ncols):
@@ -203,36 +202,25 @@ def check_grounding(answer: str, rows: list[tuple], columns: list[str]) -> tuple
         if col:
             values.add(sum(col))
 
-    def matches(x: float, tol: float) -> bool:
-        if abs(x) < 1e-9:
-            return True
-        # 允许值与显示精度两者取宽：四舍五入到两位的数字，误差可能是半个最小单位
-        for v in values:
-            eps = max(tol, abs(v) * 1e-6, 0.005)
-            if abs(x - v) <= eps:
-                return True
-            # 百分比/比率（0.1234 → 12.34%）
-            if abs(x / 100 - v) <= max(tol / 100, 1e-4):
-                return True
-        return False
-
-    # 只校验「像指标的数字」：长度 ≥ 3 或有小数，避免把「前 3 名」「2025 年」全算进去
     ungrounded: list[str] = []
     for m in _NUM_RE.finditer(answer):
-        raw = m.group(0)
-        # 数字与单位之间可能有空格（「12 万元」很常见），先跳过空白再取单位
-        rest = answer[m.end():m.end() + 3].lstrip()
+        raw = m.group(0).rstrip(".,")
+        rest = answer[m.end():].lstrip()
         suffix = rest[:1]
+        if suffix in ("年", "月", "日", "季") and raw.isdigit():
+            continue
+        if raw.isdigit() and suffix in ("名", "位") and int(raw) <= len(rows):
+            continue
         parsed = _normalize_number(raw, suffix)
         if parsed is None:
             continue
         x, tol = parsed
-        if abs(x) < 10 and "." not in raw:
-            continue          # 排名、月份、个数之类的小整数不校验
-        if 1900 <= x <= 2100 and "." not in raw:
-            continue          # 年份不校验（结果里未必有年份列）
-        if not matches(x, tol):
-            ungrounded.append(raw)
+        if abs(x) < 10 and "." not in raw and suffix not in (
+            "%", "％", "万", "亿", "元", "笔", "件", "单", "家", "个", "人"
+        ):
+            continue
+        if not any(abs(x - v) <= tol + 1e-9 for v in values):
+            ungrounded.append(raw + (suffix if suffix in ("万", "亿", "%", "％") else ""))
     return (not ungrounded), ungrounded
 
 
@@ -252,6 +240,7 @@ class AnalyticsAgent:
         self.llm = llm
         self.runner = runner
         self.cfg = cfg or AgentConfig()
+        self.examples = tuple(examples)
         self.retriever = BM25Retriever().fit(list(examples))
 
     # ── 检索 ──────────────────────────────────────────
@@ -260,13 +249,16 @@ class AnalyticsAgent:
         if not self.cfg.use_fewshot:
             return []
         if self.cfg.use_fewshot_retrieval:
-            hits = self.retriever.search(question, k=self.cfg.fewshot_k)
-            return [e for e, _ in hits]
-        return list(EXAMPLES)[: self.cfg.fewshot_k]
+            ranked = [e for e, _ in self.retriever.search(question, k=len(self.examples))]
+        else:
+            ranked = list(self.examples)
+        if self.cfg.exclude_exact_examples:
+            ranked = [e for e in ranked if e.question.strip() != question.strip()]
+        return ranked[: self.cfg.fewshot_k]
 
-    # ── 主流程 ────────────────────────────────────────
-
-    def run(self, question: str) -> AgentResult:
+    def run(self, question: str, *, with_answer: bool | None = None) -> AgentResult:
+        if with_answer is None:
+            with_answer = self.cfg.answer_question
         t0 = time.perf_counter()
         res = AgentResult(question=question)
 
@@ -274,7 +266,7 @@ class AnalyticsAgent:
         if self.llm is None:
             raise ValueError("未提供 LLM 客户端")
         examples = self._select_examples(question)
-        res.retrieved = [{"question": e.question, "score": round(self.retriever.score(question, EXAMPLES.index(e)), 3)}
+        res.retrieved = [{"question": e.question, "score": round(self.retriever.score(question, self.examples.index(e)), 3)}
                          for e in examples]
         from nl2sql.schema import to_ddl_schema, to_prompt_schema
 
@@ -307,6 +299,16 @@ class AnalyticsAgent:
         for attempt in range(self.cfg.max_repairs + 1):
             t = time.perf_counter()
             g: GuardResult = guard(sql, require_limit=self.cfg.require_limit)
+            if g.ok and self.cfg.align_grain:
+                aligned = align_sales_grain(question, g.sql)
+                if aligned != g.sql:
+                    res.steps.append(Step(
+                        "grain", True, (time.perf_counter() - t) * 1000,
+                        "Use line amounts for merchandise sales",
+                        {"original_sql": g.sql, "sql": aligned},
+                    ))
+                    t = time.perf_counter()
+                    g = guard(aligned, require_limit=self.cfg.require_limit)
             res.guard_violations = [f"[{v.rule}] {v.detail}" for v in g.violations]
             if not g.ok:
                 res.steps.append(Step("guard", False, (time.perf_counter() - t) * 1000,
@@ -351,7 +353,7 @@ class AnalyticsAgent:
                                   f"attempt={attempt + 1}", {"sql": sql}))
 
         # ── 阶段 5：解读 ──
-        if res.ok and self.cfg.answer_question and self.llm is not None:
+        if res.ok and with_answer and self.llm is not None:
             t = time.perf_counter()
             table = self.runner.render_for_llm(
                 _exec_like(res), max_rows=30
@@ -366,8 +368,7 @@ class AnalyticsAgent:
                 if self.cfg.enforce_grounding:
                     grounded, bad = check_grounding(answer, res.rows, res.columns)
                     if not grounded:
-                        # 不重试、不纠正：直接把不可核实的数字标出来。
-                        # 重试一次的成本比标出来高，而且模型第二次大概率还是编。
+                        answer = "解读中有数字无法核实，请以查询结果表为准。"
                         res.steps.append(Step(
                             "grounding", False, (time.perf_counter() - t) * 1000,
                             f"解读中出现结果集里没有的数字：{bad}",
